@@ -184,13 +184,14 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <label>Seu nome</label>
       <input type="text" id="bkName" placeholder="Nome completo" maxlength="60">
       <label>Seu WhatsApp</label>
-      <input type="tel" id="bkPhone" placeholder="(00) 90000-0000" maxlength="16">
+      <input type="tel" id="bkPhone" placeholder="(00) 90000-0000" maxlength="22">
       
       <div id="bkError"></div>
       <br>
       <button class="btn btn-gold" style="width:100%" onclick="submitBooking()">CONFIRMAR AGENDAMENTO</button>
     </div>
 
+    <div class="booking-wrap hidden" id="pixResult"></div>
     <div class="booking-wrap confirm-box hidden" id="bookingDone">
       <div class="check">✓</div>
       <h2 style="margin:14px 0 6px">Agendamento <span class="gold-text">Confirmado!</span></h2>
@@ -244,6 +245,7 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
         <div class="tab active" data-tab="ag" onclick="showTab('ag',this)">Agendamentos</div>
         <div class="tab" data-tab="sv" onclick="showTab('sv',this)">Serviços e Preços</div>
         <div class="tab" data-tab="hr" onclick="showTab('hr',this)">Horários de Funcionamento</div>
+        <div class="tab" data-tab="cl" onclick="showTab('cl',this)">Controle de clientes</div>
         <div class="tab" data-tab="cfg" onclick="showTab('cfg',this)">Configurações</div>
         <div class="tab" onclick="adminLogout()">⏻ Sair</div>
       </div>
@@ -251,6 +253,7 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <div id="tab-sv" class="hidden"></div>
       <div id="tab-hr" class="hidden"></div>
       <div id="tab-cfg" class="hidden"></div>
+      <div id="tab-cl" class="hidden"></div>
     </div>
   </div>
 </section>
@@ -414,7 +417,7 @@ async function bkApply(fn,reason='edicao'){
   if(removed.length&&reason!=='cancelado')throw new Error('Proteção: exclusão sem cancelamento confirmado.');
   const upd={};
   for(const k in m){
-    if(!next[k]){const old=m[k];const cancelledAt=Date.now();old.lockStart=old.lockStart||takenKeysFor(old.date,old.time,old.dur)[0]?.split('_')[1]||old.time;upd['archive/'+old.id]={...old,archivedAt:cancelledAt,reason:reason};upd['bookings/'+k]={...old,status:'cancelled',cancelledAt,rev:(Number(old.rev)||0)+1};upd['slots/'+old.id]=null;takenKeysFor(old.date,old.time,old.dur).forEach(tk=>{upd['taken/'+tk]=null;});} /* apagar booking apaga a trava junto, no mesmo PATCH */
+    if(!next[k]){const old=m[k];if(old.noShow)throw new Error('Histórico de falta protegido.');if(old.paymentStatus==='pending')upd['pixPending/'+old.phone]=null;const cancelledAt=Date.now();old.lockStart=old.lockStart||takenKeysFor(old.date,old.time,old.dur)[0]?.split('_')[1]||old.time;upd['archive/'+old.id]={...old,archivedAt:cancelledAt,reason:reason};upd['bookings/'+k]={...old,status:'cancelled',cancelledAt,rev:(Number(old.rev)||0)+1};upd['slots/'+old.id]=null;takenKeysFor(old.date,old.time,old.dur).forEach(tk=>{upd['taken/'+tk]=null;});} /* apagar booking apaga a trava junto, no mesmo PATCH */
     else if(JSON.stringify(next[k])!==JSON.stringify(m[k])){const b=next[k],old=m[k];b.rev=(Number(old.rev)||0)+1;b.lockStart=takenKeysFor(b.date,b.time,b.dur)[0]?.split('_')[1]||b.time;upd['bookings/'+k]=b;upd['slots/'+b.id]={id:b.id,date:b.date,time:b.time,dur:b.dur,createdAt:b.createdAt||Date.now()};if(old.date!==b.date||old.time!==b.time||old.dur!==b.dur){const oK=takenKeysFor(old.date,old.time,old.dur),nK=takenKeysFor(b.date,b.time,b.dur);oK.forEach(tk=>{if(!nK.includes(tk))upd['taken/'+tk]=null;});nK.forEach(tk=>{upd['taken/'+tk]=takenValFor(b,tk);});}} /* só mexe na trava se data/hora/duração mudou: done=true não toca na trava */
   }
   for(const k in next){if(!m[k]){const b=next[k];b.rev=0;b.lockStart=takenKeysFor(b.date,b.time,b.dur)[0]?.split('_')[1]||b.time;upd['bookings/'+k]=b;upd['slots/'+b.id]={id:b.id,date:b.date,time:b.time,dur:b.dur,createdAt:b.createdAt||Date.now()};takenKeysFor(b.date,b.time,b.dur).forEach(tk=>{upd['taken/'+tk]=takenValFor(b,tk);});}}
@@ -760,6 +763,100 @@ function renderSlots(){
   if(!any)box.innerHTML='<p class="slot-empty">Sem horários disponíveis nesta data.</p>';
 }
 
+/* ============ CONTROLE DE CLIENTES E PIX MANUAL (candidato) ============ */
+function normalizeClientPhone(raw){
+  let n=String(raw||'').replace(/\D/g,'');
+  if((n.length===12||n.length===13)&&n.startsWith('55'))n=n.slice(2);
+  return /^[1-9][0-9]{9,10}$/.test(n)?n:'';
+}
+async function readClientLevel(phone){
+  const v=await readDb('/clientControl/'+phone+'/level');
+  if(v===null)return 0;if([0,1,2].includes(v))return v;
+  throw new Error('Restrição inválida');
+}
+function nextClientRecord(old,level,reason,bookingId=null){
+  const rec=old||{level:0,rev:0,count:0};
+  const event={at:Date.now(),from:rec.level,to:level,reason};
+  if(bookingId)event.bookingId=String(bookingId);
+  return {...rec,level,rev:rec.rev+1,count:rec.count+(bookingId?1:0),events:{...(rec.events||{}),[newBkId()]:event}};
+}
+const levelLabel=n=>['Liberado','Pix obrigatório','Bloqueado'][n]||'Inválido';
+function showPixResult(b,key){
+  const el=document.getElementById('pixResult');el.replaceChildren();
+  const h=document.createElement('h2');h.textContent='Aguardando pagamento Pix';el.append(h);
+  const info=document.createElement('p');info.textContent=b.service+' — '+bookingDateBR(b.date)+' às '+b.time+' — R$ '+Number(b.price).toFixed(2).replace('.',',');el.append(info);
+  const msg=document.createElement('p');msg.textContent='O horário está reservado provisoriamente, mas não está confirmado. Confira a chave, pague o valor integral e envie o comprovante ao barbeiro. Aguarde a confirmação. Caso não possa pagar, solicite o cancelamento.';el.append(msg);
+  const lab=document.createElement('label');lab.textContent='Chave Pix';el.append(lab);
+  const inp=document.createElement('input');inp.readOnly=true;inp.value=key;el.append(inp);
+  const copy=document.createElement('button');copy.className='btn btn-outline';copy.textContent='Copiar chave Pix';copy.onclick=async()=>{try{await navigator.clipboard.writeText(key);copy.textContent='Chave copiada';}catch(e){inp.select();alert('Copie a chave selecionada.');}};el.append(copy);
+  const wa=document.createElement('a');wa.className='btn btn-gold';wa.target='_blank';wa.rel='noopener';wa.textContent='Enviar comprovante pelo WhatsApp';wa.href=waLink('Olá! Solicitação de horário '+b.id+' — '+b.name+' — '+b.service+' — '+bookingDateBR(b.date)+' às '+b.time+'. Vou enviar o comprovante Pix para conferência.');el.append(wa);
+  const back=document.createElement('button');back.className='btn btn-outline';back.textContent='Voltar';back.onclick=resetBooking;el.append(back);
+  document.getElementById('bookingForm').classList.add('hidden');el.classList.remove('hidden');el.scrollIntoView({behavior:'smooth',block:'center'});
+}
+let clientControlBusy=false;
+async function renderClientControl(){
+  const el=document.getElementById('tab-cl'),version=adminSessionVersion;if(!admOk||!adminTok)return;
+  el.innerHTML='<h3>Controle de clientes</h3><p>Carregando…</p>';
+  try{
+    const [data,key]=await Promise.all([readDb('/clientControl'),readDb('/pixConfig/key')]);checkSession(version);if(!admOk)return;
+    el.innerHTML='<h3>Controle de clientes</h3><p style="color:var(--muted)">Somente clientes com restrição de nível 1 verão o Pix. O histórico permanece após a liberação.</p><label>Chave Pix (preferencialmente aleatória)</label><input id="clientPixKey" maxlength="140"><button class="btn btn-outline" id="saveClientPix">Salvar chave Pix</button><label>WhatsApp com DDD</label><input id="clientSearch" placeholder="Pesquisar nome ou telefone"><div id="clientList"></div>';
+    el.querySelector('#clientPixKey').value=typeof key==='string'?key:'';
+    el.querySelector('#saveClientPix').onclick=async()=>{if(!admOk||!adminTok||clientControlBusy)return;const v=el.querySelector('#clientPixKey').value.trim();if(!v||v.length>140)return alert('Informe uma chave Pix válida.');if(!confirm('Salvar esta chave para os clientes restritos? Confira se ela pertence à conta correta.'))return;clientControlBusy=true;try{checkSession(version);await dbPatch({'pixConfig/key':v});checkSession(version);alert('Chave salva.');}catch(e){netErr(e);}finally{clientControlBusy=false;}};
+    const clients=new Map();Object.entries(data||{}).forEach(([phone,r])=>{if(normalizeClientPhone(phone)===phone)clients.set(phone,{...r,phone});});
+    bookings.forEach(b=>{const n=normalizeClientPhone(b.phone);if(n){const c=clients.get(n)||{phone:n,level:0,count:0};c.name=b.name;clients.set(n,c);}});
+    const search=el.querySelector('#clientSearch'),list=el.querySelector('#clientList');
+    const paint=()=>{list.replaceChildren();const q=search.value.trim().toLowerCase(),digits=normalizeClientPhone(q);let entries=[...clients.values()].filter(c=>!q||c.phone.includes(q.replace(/\D/g,'')||'__')||String(c.name||'').toLowerCase().includes(q));
+      if(digits&&!clients.has(digits))entries.unshift({phone:digits,level:0,count:0});
+      entries.sort((a,b)=>b.level-a.level||a.phone.localeCompare(b.phone));
+      for(const c of entries){const card=document.createElement('div');card.className='card';card.style.cssText='padding:15px;margin:10px 0';const title=document.createElement('p');title.textContent=(c.name?c.name+' — ':'')+c.phone+' | '+levelLabel(c.level)+' | Faltas: '+c.count;card.append(title);
+        const sel=document.createElement('select');[0,1,2].forEach(i=>{const o=document.createElement('option');o.value=i;o.textContent=levelLabel(i);sel.append(o);});sel.value=c.level;card.append(sel);
+        const save=document.createElement('button');save.className='btn btn-gold';save.textContent='Salvar restrição';save.onclick=()=>changeClientLevel(c.phone,Number(sel.value),c.rev||0);card.append(save);
+        const details=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Histórico';details.append(sum);Object.values(c.events||{}).sort((a,b)=>b.at-a.at).forEach(e=>{const line=document.createElement('p');line.textContent=new Date(e.at).toLocaleString('pt-BR')+' — '+e.reason+' — '+levelLabel(e.from)+' → '+levelLabel(e.to);details.append(line);});card.append(details);list.append(card);}
+      if(!entries.length)list.textContent='Nenhum cliente encontrado. Digite o telefone completo para adicionar.';};search.oninput=paint;paint();
+  }catch(e){if(version===adminSessionVersion)el.textContent='Não foi possível carregar o controle de clientes. Abra a aba novamente.';}
+}
+async function changeClientLevel(phone,level,expectedRev){
+  if(!admOk||!adminTok||clientControlBusy||normalizeClientPhone(phone)!==phone||![0,1,2].includes(level))return;
+  if(!confirm('Alterar '+phone+' para '+levelLabel(level)+'? O histórico será preservado.'))return;
+  const version=adminSessionVersion;clientControlBusy=true;
+  try{const old=await readDb('/clientControl/'+phone);checkSession(version);if((old?.rev||0)!==expectedRev)throw new Error('Outra sessão alterou a restrição. Atualize.');if((old?.level||0)!==level)await dbPatch({['clientControl/'+phone]:nextClientRecord(old,level,'Alteração manual')});checkSession(version);await renderClientControl();}
+  catch(e){alert('Alteração não confirmada. Confira a lista antes de repetir.');}finally{clientControlBusy=false;}
+}
+function decorateBookingCards(box){
+  box.querySelectorAll('[data-bkid]').forEach(card=>{const b=bookings.find(x=>String(x.id)===card.dataset.bkid);if(!b)return;
+    const pending=b.paymentStatus==='pending',paid=b.paymentStatus==='paid',missed=b.noShow===true;
+    if(pending||paid||missed){const tag=document.createElement('span');tag.className='badge';tag.textContent=missed?'Não compareceu':pending?'Aguardando Pix — não confirmado':'Pix recebido';card.firstElementChild.append(document.createElement('br'),tag);}
+    if(pending||missed||paid)card.querySelectorAll('select').forEach(e=>e.remove());
+    if(pending||missed){card.querySelectorAll('button').forEach(e=>{if(missed||!e.textContent.includes('Cancelar'))e.remove();});card.querySelectorAll('a').forEach(e=>e.remove());}
+    const add=(text,fn)=>{const e=document.createElement('button');e.className='btn btn-outline';e.style.cssText='padding:7px 14px;font-size:13px';e.textContent=text;e.onclick=fn;card.append(e);};
+    if(pending){add('Confirmar Pix',()=>confirmClientPix(b.id));add('WhatsApp',()=>window.open(waClient(b.phone,'Olá! Estou aguardando a confirmação do pagamento para seu horário.'),'_blank','noopener'));}
+    if(!pending&&!missed&&!b.done&&new Date(b.date+'T'+b.time+':00').getTime()+Number(b.dur||0)*60000<=Date.now())add('Não compareceu',()=>markNoShow(b.id));
+  });
+}
+async function markNoShow(id){
+  if(!admOk||!adminTok||clientControlBusy||adminBookingEdit)return;
+  if(!confirm('Registrar falta sem aviso? Primeira falta exige Pix; segunda bloqueia. Uma falta justificada não deve ser registrada.'))return;
+  clientControlBusy=true;adminBookingEdit=true;const version=adminSessionVersion;
+  try{const map=await bkMap();const pair=Object.entries(map).find(([,b])=>String(b.id)===String(id));if(!pair)throw new Error('Agendamento ausente.');const [k,b]=pair;
+    if(b.done||b.noShow||b.paymentStatus==='pending'||new Date(b.date+'T'+b.time+':00').getTime()+Number(b.dur)*60000>Date.now())throw new Error('Agendamento não elegível.');
+    const phone=normalizeClientPhone(b.phone);if(!phone)throw new Error('Telefone inválido.');const old=await readDb('/clientControl/'+phone);checkSession(version);
+    const level=(old?.count||0)>=1||old?.level===2?2:1;
+    await dbPatch({['bookings/'+k]:{...b,noShow:true,rev:(Number(b.rev)||0)+1},['clientControl/'+phone]:nextClientRecord(old,level,'Não compareceu',b.id)});checkSession(version);bookings=await getBk();checkSession(version);renderTabAg();
+  }catch(e){alert('Falta não confirmada: '+e.message+' Confira a agenda antes de repetir.');}finally{clientControlBusy=false;adminBookingEdit=false;}
+}
+async function confirmClientPix(id){
+  if(!admOk||!adminTok||clientControlBusy||adminBookingEdit)return;
+  const seen=bookings.find(b=>String(b.id)===String(id));if(!seen||seen.paymentStatus!=='pending')return;
+  if(!confirm('Você conferiu no aplicativo do banco o recebimento de R$ '+Number(seen.price).toFixed(2).replace('.',',')+'? Não confirme apenas pelo comprovante.'))return;
+  clientControlBusy=true;adminBookingEdit=true;const version=adminSessionVersion;
+  try{const map=await bkMap();const pair=Object.entries(map).find(([,b])=>String(b.id)===String(id));if(!pair)throw new Error('Agendamento ausente.');const [k,b]=pair;
+    if(b.paymentStatus!=='pending'||b.price!==seen.price||b.date!==seen.date||b.time!==seen.time||new Date(b.date+'T'+b.time+':00').getTime()<=Date.now())throw new Error('Reserva alterada ou horário já passou. Combine a solução manualmente.');
+    const [pointer,level]=await Promise.all([readDb('/pixPending/'+b.phone),readClientLevel(b.phone)]);checkSession(version);if(pointer!==String(b.id)||level===2)throw new Error('Reserva ou restrição alterada.');
+    await dbPatch({['bookings/'+k]:{...b,paymentStatus:'paid',paidAt:Date.now(),rev:(Number(b.rev)||0)+1},['pixPending/'+b.phone]:null});checkSession(version);bookings=await getBk();checkSession(version);renderTabAg();
+    if(confirm('Pagamento confirmado. Abrir WhatsApp para avisar o cliente?'))window.open(waClient(b.phone,'Pagamento recebido! Seu horário está confirmado: '+bookingDateBR(b.date)+' às '+b.time+'. Até breve!'),'_blank','noopener');
+  }catch(e){alert('Pagamento não confirmado: '+e.message+' Confira antes de repetir.');}finally{clientControlBusy=false;adminBookingEdit=false;}
+}
+
 /* ============ BOOKING ============ */
 let savingBk=false;
 async function submitBooking(){
@@ -768,7 +865,7 @@ async function submitBooking(){
   const sid=document.getElementById('bkService').value;
   const date=document.getElementById('bkDate').value;
   const name=document.getElementById('bkName').value.trim();
-  const phone=document.getElementById('bkPhone').value.trim();
+  const phone=normalizeClientPhone(document.getElementById('bkPhone').value);
   const s=svc(sid);
   const fail=m=>err.innerHTML='<div class="notice err" style="margin-top:14px">'+m+'</div>';
   if(!s||!Number.isFinite(Number(s.dur))||Number(s.dur)<5)return fail('Serviço inválido. Atualize o site e tente novamente.');
@@ -780,8 +877,13 @@ async function submitBooking(){
   // Alterações na tela durante a espera não modificam este pedido.
   const chosenTime=selSlot;
   if(!name)return fail('Informe seu nome.');
-  {const dg=phone.replace(/\D/g,'').length;if(dg<10||dg>11)return fail('Informe um WhatsApp válido com DDD.');}
+  if(!phone)return fail('Informe um WhatsApp válido com DDD.');
   savingBk=true;
+  let gate,pixKey='';
+  try{gate=await readClientLevel(phone);if(gate===2){savingBk=false;return fail('Agendamento indisponível. <a href="'+esc(waLink('Olá, gostaria de solicitar a liberação do meu agendamento.'))+'" target="_blank" rel="noopener">Fale com o barbeiro.</a>');}
+    if(gate===1){pixKey=await readDb('/pixConfig/key');if(typeof pixKey!=='string'||!pixKey.trim()){savingBk=false;return fail('Pagamento antecipado necessário. Fale com o barbeiro para combinar.');}
+      if(!confirm('Para este agendamento é necessário pagar o valor integral via Pix. O horário ficará aguardando conferência manual. Deseja continuar?')){savingBk=false;return;}}
+  }catch(e){savingBk=false;return fail('Não foi possível verificar a autorização de agendamento. Tente novamente.');}
   // Confirma configurações e preços antes do envio: mudanças de expediente podem
   // acontecer enquanto o cliente está com a página aberta.
   const currentCfg=await dbGet('/cfg'),currentSv=await dbGet('/services');
@@ -814,9 +916,11 @@ async function submitBooking(){
   }
   if(!isBookableWeekDate(date)){savingBk=false;fillDates();renderSlots();return fail('A semana mudou. Selecione uma data disponível da nova semana.');}
   const bk={id:newBkId(),rev:0,lockStart:takenKeysFor(date,chosenTime,s.dur)[0]?.split('_')[1]||chosenTime,createdAt:Date.now(),serviceId:s.id,service:s.name,price:s.price,dur:s.dur,date,time:chosenTime,name,phone};
-  let waWin=null;try{waWin=window.open('about:blank','_blank');}catch(e){}
+  if(gate===1)bk.paymentStatus='pending';
+  let waWin=null;if(gate===0)try{waWin=window.open('about:blank','_blank');}catch(e){}
   const slotV={id:bk.id,date:bk.date,time:bk.time,dur:bk.dur,createdAt:bk.createdAt};
   const upd={['slots/'+bk.id]:slotV,['bookings/'+bk.id]:bk};
+  if(gate===1)upd['pixPending/'+phone]=bk.id;
   takenKeysFor(bk.date,bk.time,bk.dur).forEach(tk=>{upd['taken/'+tk]=takenValFor(bk,tk);});
   let accepted=false,writeError=null;
   try{
@@ -855,6 +959,7 @@ async function submitBooking(){
   try{const fresh=await getBk();if(fresh.some(b=>String(b.id)===String(bk.id)))bookings=fresh;}catch(_){}
   fillDates();
   renderSlots();
+  if(gate===1){showPixResult(bk,pixKey);return;}
   const msg='✅ *AGENDAMENTO CONFIRMADO — HÉRCULES BARBER*\n\n👤 Cliente: '+name+'\n💈 Serviço: '+s.name+'\n📅 Data: '+date.split('-').reverse().join('/')+' às '+chosenTime+'\n💰 Valor: R$ '+s.price.toFixed(2).replace('.',',')+'\n\nAté breve!';
   document.getElementById('doneMsg').innerHTML='<b style="color:var(--gold)">'+esc(s.name)+'</b> · '+date.split('-').reverse().join('/')+' às <b>'+chosenTime+'</b><br>Cliente: '+esc(name);
   const wa=waLink(msg);
@@ -867,6 +972,7 @@ async function submitBooking(){
   document.getElementById('bookingDone').scrollIntoView({behavior:'smooth',block:'center'});
 }
 function resetBooking(){
+  document.getElementById('pixResult').classList.add('hidden');document.getElementById('pixResult').replaceChildren();
   document.getElementById('bookingDone').classList.add('hidden');
   document.getElementById('bookingForm').classList.remove('hidden');
   document.getElementById('bkName').value='';document.getElementById('bkPhone').value='';
@@ -948,11 +1054,12 @@ async function adminLogin(){
 }
 function adminLogout(){
   clearBookingNotice();
+  document.getElementById('pixResult').replaceChildren();document.getElementById('pixResult').classList.add('hidden');document.getElementById('bookingForm').classList.remove('hidden');
   // Ocultar o painel não basta: remover também nomes/telefones do DOM e memória.
   adminSessionVersion++;admOk=false;adminTok=null;adminRef=null;adminExp=0;authRefresh=null;
   bookings=[];agendaCarregada=false;bkSeen=null;lastWeekTotal=null;
   document.getElementById('adminPanel').classList.add('hidden');
-  ['ag','sv','hr','cfg'].forEach(t=>document.getElementById('tab-'+t).replaceChildren());
+  ['ag','sv','hr','cfg','cl'].forEach(t=>document.getElementById('tab-'+t).replaceChildren());
   document.getElementById('rsModal').style.display='none';rsB=null;
   document.getElementById('rsName').textContent='';
   document.getElementById('rsDate').value='';document.getElementById('rsTime').value='';
@@ -966,7 +1073,8 @@ function adminLogout(){
 function showTab(t,el){document.querySelectorAll('.tab[data-tab]').forEach(x=>x.classList.remove('active'));
   if(el)el.classList.add('active');
   if(t==='sv'&&admOk&&!serviceBusy)renderTabSv();
-  ['ag','sv','hr','cfg'].forEach(x=>document.getElementById('tab-'+x).classList.toggle('hidden',x!==t));}
+  if(t==='cl'&&admOk)renderClientControl();
+  ['ag','sv','hr','cfg','cl'].forEach(x=>document.getElementById('tab-'+x).classList.toggle('hidden',x!==t));}
 
 function renderAdmin(){renderTabAg();renderTabSv();renderTabHr();renderTabCfg();}
 
@@ -984,7 +1092,7 @@ function renderTabAg(){
   }
   if(!fut.length){
     box.innerHTML=top+'<div class="notice info">Nenhum agendamento futuro. Os atendimentos passados são ocultados automaticamente para não acumular.</div>';
-    return;
+    if(oldOpen)fillOld();return;
   }
   // Contagem apenas de agendamentos ativos por data; cancelados ficam em /archive,
   // fora de /bookings. O contador só lê os dados, sem gravar ou excluir no Firebase.
@@ -995,17 +1103,17 @@ function renderTabAg(){
   const mSeg=mondayISO();
   const prevSegDate=new Date(mSeg+'T12:00:00');prevSegDate.setDate(prevSegDate.getDate()-7);
   const prevSeg=isoDate(prevSegDate);
-  const prevBookings=(bookings||[]).filter(b=>b.date>=prevSeg&&b.date<mSeg&&b.done);
+  const prevBookings=(bookings||[]).filter(b=>b.date>=prevSeg&&b.date<mSeg&&(b.done||b.paymentStatus==='paid'));
   const prevTotal=prevBookings.length?prevBookings.reduce((v,b)=>v+Number(b.price||0),0):lastWeekTotal;
-  const recSem=(bookings||[]).filter(b=>b.date>=mSeg&&b.done).reduce((a,b)=>a+Number(b.price||0),0);
-  const pendSem=(bookings||[]).filter(b=>b.date>=mSeg&&!b.done).reduce((a,b)=>a+Number(b.price||0),0);
+  const recSem=(bookings||[]).filter(b=>b.date>=mSeg&&(b.done||b.paymentStatus==='paid')).reduce((a,b)=>a+Number(b.price||0),0);
+  const pendSem=(bookings||[]).filter(b=>b.date>=mSeg&&!b.done&&!b.noShow&&b.paymentStatus!=='paid').reduce((a,b)=>a+Number(b.price||0),0);
   top='<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px">'
     +'<span class="badge" style="background:rgba(184,137,79,.12);border:1px solid var(--gold);color:var(--gold);padding:8px 14px;border-radius:999px;font-size:14px">📅 Semana — recebido: <b>R$ '+recSem.toFixed(2).replace('.',',')+'</b></span>'
     +(pendSem>0?'<span class="badge" style="background:rgba(255,255,255,.05);border:1px solid #444;color:var(--muted);padding:8px 14px;border-radius:999px;font-size:14px">⏳ A receber: R$ '+pendSem.toFixed(2).replace('.',',')+'</span>':'')
     +(prevTotal!=null?'<span class="badge" style="background:rgba(255,255,255,.06);border:1px solid #444;color:var(--muted);padding:8px 14px;border-radius:999px;font-size:14px">📆 Semana passada: <b style="color:var(--gold)">R$ '+prevTotal.toFixed(2).replace('.',',')+'</b></span>':'')
     +'</div>'+top;
   const rec={},pend={};
-  sorted.forEach(b=>{const t=b.done?rec:pend;t[b.date]=(t[b.date]||0)+Number(b.price||0);});
+  sorted.forEach(b=>{if(b.noShow&&b.paymentStatus!=='paid')return;const t=(b.done||b.paymentStatus==='paid')?rec:pend;t[b.date]=(t[b.date]||0)+Number(b.price||0);});
   const totalHtml=d=>'<div style="display:flex;align-items:center;gap:8px;margin:-2px 0 10px;font-size:14px;flex-wrap:wrap">'
     +'<span class="badge" style="background:rgba(184,137,79,.12);border:1px solid var(--gold);color:var(--gold);padding:6px 14px;border-radius:999px">💰 Recebido: <b>R$ '+(rec[d]||0).toFixed(2).replace('.',',')+'</b></span>'
     +((pend[d]||0)>0?'<span class="badge" style="background:rgba(255,255,255,.05);border:1px solid #444;color:var(--muted);padding:6px 14px;border-radius:999px">⏳ A receber: R$ '+pend[d].toFixed(2).replace('.',',')+'</span>':'')
@@ -1023,7 +1131,7 @@ function renderTabAg(){
     }
     const atendido=!!b.done; /* confirmado manualmente pelo barbeiro */
     const podeConfirmar=!atendido&&new Date(b.date+'T'+b.time+':00').getTime()+Number(b.dur||0)*60000<agora; /* horário já passou: libera o botão de confirmar */
-    html+='<div class="card" style="padding:16px 20px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'+(atendido?'opacity:.65;border-left:4px solid #2ecc71;':'')+'">'
+    html+='<div data-bkid="'+esc(b.id)+'" class="card" style="padding:16px 20px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'+(atendido?'opacity:.65;border-left:4px solid #2ecc71;':'')+'">'
       +'<div><b style="color:var(--gold)">'+esc(b.time)+'</b> — '+esc(b.service)+' <span class="badge">R$ '+Number(b.price).toFixed(2).replace('.',',')+'</span>'
       +(atendido?' <span class="badge" style="background:rgba(46,204,113,.15);border:1px solid #2ecc71;color:#2ecc71">✅ Atendido</span>':'')
       +'<br><span style="color:var(--muted);font-size:13px">'+esc(b.name)+' · 📱 '+esc(b.phone)+'</span></div>'
@@ -1037,7 +1145,7 @@ function renderTabAg(){
       +'<button class="btn btn-danger" onclick="cancelBk(\''+b.id+'\')">Cancelar</button></div></div>';
   });
   box.innerHTML=html;
-  if(oldOpen)fillOld();
+  decorateBookingCards(box);if(oldOpen)fillOld();
 }
 function toggleOld(){
   oldOpen=!oldOpen;
@@ -1053,7 +1161,7 @@ function fillOld(){
   const t=todayISO();
   const old=bookings.filter(b=>b.date<t).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
   const totaisOld={},clientesAntigos={};
-  old.forEach(b=>{totaisOld[b.date]=(totaisOld[b.date]||0)+Number(b.price||0);clientesAntigos[b.date]=(clientesAntigos[b.date]||0)+1;});
+  old.forEach(b=>{totaisOld[b.date]=(totaisOld[b.date]||0)+(b.noShow&&b.paymentStatus!=='paid'?0:Number(b.price||0));clientesAntigos[b.date]=(clientesAntigos[b.date]||0)+1;});
   let last='',html='';
   old.forEach(b=>{
     if(b.date!==last){
@@ -1064,20 +1172,20 @@ function fillOld(){
         +'<span class="badge" style="font-size:12px;padding:5px 10px">👥 '+qt+' '+(qt===1?'cliente agendado':'clientes agendados')+'</span>'
         +'</div><div style="font-size:13px;color:var(--muted);margin:-4px 0 10px">💰 Total do dia: <b style="color:var(--gold)">R$ '+totaisOld[b.date].toFixed(2).replace('.',',')+'</b></div>';
     }
-    html+='<div class="card" style="padding:14px 18px;margin-bottom:10px;opacity:.75;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">'
+    html+='<div data-bkid="'+esc(b.id)+'" class="card" style="padding:14px 18px;margin-bottom:10px;opacity:.75;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">'
       +'<div><b style="color:var(--gold)">'+esc(b.time)+'</b> — '+esc(b.service)+' <span class="badge">R$ '+Number(b.price).toFixed(2).replace('.',',')+'</span>'
       +(b.done?' <span class="badge" style="background:rgba(46,204,113,.15);border:1px solid #2ecc71;color:#2ecc71">✅ Atendido</span>':' <span class="badge">⏳ Não confirmado</span>')
       +'<br><span style="color:var(--muted);font-size:13px">'+esc(b.name)+' · 📱 '+esc(b.phone)+'</span></div>'
       +(b.done?'':'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" style="padding:7px 14px;font-size:13px;border-color:#2ecc71;color:#2ecc71" onclick="doneBk(\''+b.id+'\')">✅ Confirmar corte</button><button class="btn btn-danger" onclick="cancelBk(\''+b.id+'\')">Cancelar</button></div>')
       +'</div>';
   });
-  el.innerHTML=html||'<div class="notice info">Nenhum agendamento antigo.</div>';
+  el.innerHTML=html||'<div class="notice info">Nenhum agendamento antigo.</div>';decorateBookingCards(el);
 }
 /* O histórico antigo permanece no Firebase e apenas é ocultado na interface.
    Arquivamento em massa desativado para impedir exclusões acidentais. */
 
 async function changeService(id,sid){
-  const b=bookings.find(x=>String(x.id)===String(id));if(!b)return;
+  const b=bookings.find(x=>String(x.id)===String(id));if(!b||b.paymentStatus||b.noShow)return;
   const sv=svcOk().find(x=>String(x.id)===String(sid));if(!sv)return;
   if(!confirm('Trocar o serviço de "'+b.service+'" para "'+sv.name+'" (R$ '+sv.price.toFixed(2).replace('.',',')+')?')){renderAdmin();return;}
   try{
@@ -1095,7 +1203,7 @@ async function changeService(id,sid){
     if(bate){alert('⛔ "'+sv.name+'" dura '+sv.dur+' min e bate com o agendamento das '+bate.time+' ('+bate.name+'). Remarque um dos dois antes de trocar o serviço.');renderAdmin();return;}
     bookings=await bkApply(m=>{
       const current=Object.values(m).find(x=>String(x.id)===String(id));
-      if(!current)throw new Error('Agendamento foi cancelado ou alterado em outra sessão.');
+      if(!current||current.noShow||current.paymentStatus)throw new Error('Agendamento foi cancelado ou alterado em outra sessão.');
       if(!bookingFitsSchedule({...current,dur:Number(sv.dur)},freshCfg||cfg))throw new Error('Serviço fora do expediente.');
       if(Object.values(m).some(x=>String(x.id)!==String(id)&&x.date===current.date&&overlaps(toMin(current.time),toMin(current.time)+Number(sv.dur),toMin(x.time),toMin(x.time)+Number(x.dur))))throw new Error('Conflito de horário.');
       Object.assign(current,{serviceId:sv.id,service:sv.name,price:sv.price,dur:sv.dur});
@@ -1104,19 +1212,20 @@ async function changeService(id,sid){
   }catch(e){alert('Não foi possível trocar o serviço: a agenda pode ter sido alterada em outra sessão. Atualize e tente novamente.');}
 }
 async function doneBk(id){
-  const b=bookings.find(x=>String(x.id)===String(id));if(!b)return;
+  const b=bookings.find(x=>String(x.id)===String(id));if(!b||b.noShow||b.paymentStatus==='pending')return;
   if(!confirm('Confirmar que '+b.name+' já foi atendido? O valor entra em "Recebido".'))return;
   try{
     const latest=await getBk(); /* pega a versão mais recente do banco pra não apagar agendamentos novos */
     const target=latest.find(x=>String(x.id)===String(id));if(!target)return;
-    bookings=await bkApply(m=>{let found=false;for(const k in m)if(String(m[k].id)===String(id)){m[k].done=true;found=true;}if(!found)throw new Error('O atendimento deixou de existir na agenda ativa.');});
+    bookings=await bkApply(m=>{let found=false;for(const k in m)if(String(m[k].id)===String(id)){if(m[k].noShow||m[k].paymentStatus==='pending')throw new Error('Situação alterada');m[k].done=true;found=true;}if(!found)throw new Error('O atendimento deixou de existir na agenda ativa.');});
     renderAdmin();
   }catch(e){alert('Não foi possível confirmar o atendimento: outra sessão pode ter alterado este agendamento. Atualize a agenda.');}
 }
 let noticeActionBusy=false;
 async function cancelBk(id){
   if(noticeActionBusy||adminBookingEdit||!admOk)return;
-  if(!confirm('Cancelar este agendamento?'))return;
+  const target=bookings.find(b=>String(b.id)===String(id));if(!target||target.noShow)return;
+  if(!confirm(target.paymentStatus==='paid'?'Cancelar agendamento pago? Confira eventual devolução manual no banco. O site não estorna Pix.':'Cancelar este agendamento?'))return;
   noticeActionBusy=true;
   const version=adminSessionVersion,w=bookNoticeWindow();
   let cancelled=null,committed=false;
@@ -1181,7 +1290,7 @@ async function rsConfirm(){
     const rangeFresh=dailySchedule(nd,cfgFresh||cfg).ranges,stFresh=toMin(nt);
     bookings=await bkApply(m=>{
       const me=Object.values(m).find(x=>String(x.id)===String(idr)),a=toMin(nt);
-      if(!me)throw new Error('Agendamento não existe mais na agenda ativa. Nenhuma remarcação foi realizada.');
+      if(!me||me.noShow||me.paymentStatus==='pending')throw new Error('Agendamento não pode ser remarcado.');
       if(me.date!==original.date||me.time!==original.time)throw new Error('Agendamento alterado em outra sessão.');
       if(!rangeFresh.some(([lo,hi])=>stFresh>=lo&&stFresh+Number(me.dur)<=hi))throw new Error('Horário fora do expediente atual.');
       if(Object.values(m).some(x=>String(x.id)!==String(idr)&&x.date===nd&&overlaps(a,a+Number(me.dur),toMin(x.time),toMin(x.time)+Number(x.dur))))throw new Error('conflito');
@@ -1614,7 +1723,7 @@ async function restoreBackup(k){
     const ids=new Set([...latest.map(x=>String(x.id)),...allIds]);
     const plan=[...latest],updates={};let ignored=0,inserted=0;
     for(const b of list){
-      if(ids.has(String(b.id))||archive[b.id]){ignored++;continue;} // nunca ressuscitar cancelado ou arquivado
+      if(b.paymentStatus||b.noShow||ids.has(String(b.id))||archive[b.id]){ignored++;continue;} // nunca ressuscitar cancelado ou arquivado
       // Nunca sobrescrever uma reserva de horário existente, mesmo que esteja órfã.
       const existingSlot=await dbGet('/slots/'+b.id);
       if(existingSlot===undefined)throw new Error('Não foi possível verificar o horário existente.');
