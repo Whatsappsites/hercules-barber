@@ -187,7 +187,12 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <input type="tel" id="bkPhone" placeholder="(00) 90000-0000" maxlength="22">
       
       <div id="formPix" style="border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:18px">
-        <div style="color:var(--gold);font-size:14px;font-weight:700">Pagamento antecipado via Pix (opcional)</div>
+        <fieldset style="border:0;margin:0;padding:0;min-width:0">
+          <legend style="color:var(--gold);font-size:14px;font-weight:700;text-transform:uppercase">Forma de pagamento</legend>
+          <label style="display:flex;align-items:center;gap:9px;color:var(--text);font-size:14px;font-weight:500;text-transform:none;letter-spacing:0;margin:10px 0 6px"><input type="radio" name="bkPayment" id="bkPayLocal" value="local" checked style="width:18px;height:18px;flex:none;accent-color:var(--gold)"> Pagar na barbearia</label>
+          <label style="display:flex;align-items:center;gap:9px;color:var(--text);font-size:14px;font-weight:500;text-transform:none;letter-spacing:0;margin:10px 0 6px"><input type="radio" name="bkPayment" id="bkPayPix" value="pix" style="width:18px;height:18px;flex:none;accent-color:var(--gold)"> Pagar antecipadamente via Pix</label>
+        </fieldset>
+        <div id="formPixDetails" class="hidden" style="border-top:1px solid var(--line);margin-top:12px;padding-top:8px">
         <p id="formPixPrice" style="font-size:14px;margin-top:4px"></p>
         <p id="formPixStatus" role="status" aria-live="polite" style="font-size:12px;color:var(--muted);margin-top:6px">Informe seu WhatsApp para visualizar a chave Pix.</p>
         <div id="formPixKeyArea" class="hidden">
@@ -195,6 +200,7 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
           <input id="formPixKey" type="text" readonly autocomplete="off">
           <button id="formPixCopy" type="button" class="btn btn-outline" style="width:100%;margin-top:8px" onclick="copyFormPix()">Copiar chave Pix</button>
           <p style="color:var(--muted);font-size:12px;margin-top:8px">Confirme seu agendamento antes de pagar. Se preferir, pague na barbearia.</p>
+        </div>
         </div>
       </div>
       <div id="bkError"></div>
@@ -824,6 +830,8 @@ function refreshFormPix(){
   const gen=++formPixGeneration,phone=normalizeClientPhone(document.getElementById('bkPhone').value);
   const panel=document.getElementById('formPix'),area=document.getElementById('formPixKeyArea'),inp=document.getElementById('formPixKey'),status=document.getElementById('formPixStatus');
   formPixRequestedPhone=phone;formPixPhone='';inp.value='';area.classList.add('hidden');panel.classList.remove('hidden');
+  const selected=document.getElementById('bkPayPix').checked;
+  document.getElementById('formPixDetails').classList.toggle('hidden',!selected);
   document.getElementById('formPixCopy').textContent='Copiar chave Pix';updateFormPixPrice();
   if(!phone){status.textContent='Informe seu WhatsApp para visualizar a chave Pix.';return;}
   status.textContent='Consultando Pix…';
@@ -833,6 +841,7 @@ function refreshFormPix(){
       if(gen!==formPixGeneration)return;
       // Clientes restritos continuam no fluxo obrigatório original; bloqueados não recebem chave aqui.
       if(level!==0){panel.classList.add('hidden');return;}
+      if(!selected)return;
       const key=await readDb('/pixConfig/key');
       if(gen!==formPixGeneration)return;
       if(typeof key!=='string'||!key.trim())throw new Error('Pix indisponível');
@@ -931,6 +940,7 @@ function decorateBookingCards(box){
   box.querySelectorAll('[data-bkid]').forEach(card=>{const b=bookings.find(x=>String(x.id)===card.dataset.bkid);if(!b)return;
     const pending=b.paymentStatus==='pending',paid=b.paymentStatus==='paid',missed=b.noShow===true;
     if(pending||paid||missed){const tag=document.createElement('span');tag.className='badge';tag.textContent=missed?'Não compareceu':pending?'Aguardando Pix — não confirmado':'Pix recebido';card.firstElementChild.append(document.createElement('br'),tag);}
+    if(b.pixIntent===true&&!pending&&!paid){const tag=document.createElement('span');tag.className='badge';tag.textContent='📱 Cliente escolheu Pix antecipado';card.firstElementChild.append(document.createElement('br'),tag);}
     if(pending||missed||paid)card.querySelectorAll('select').forEach(e=>e.remove());
     if(pending||missed){card.querySelectorAll('button').forEach(e=>{if(missed||!e.textContent.includes('Cancelar'))e.remove();});card.querySelectorAll('a').forEach(e=>e.remove());}
     const add=(text,fn)=>{const e=document.createElement('button');e.className='btn btn-outline';e.style.cssText='padding:7px 14px;font-size:13px';e.textContent=text;e.onclick=fn;card.append(e);};
@@ -967,7 +977,7 @@ async function confirmClientPix(id){
 
 /* ============ BOOKING ============ */
 let savingBk=false;
-async function submitBooking(openPix=false){
+async function submitBooking(){
   if(savingBk)return;
   const err=document.getElementById('bkError');err.innerHTML='';
   const sid=document.getElementById('bkService').value;
@@ -984,6 +994,7 @@ async function submitBooking(openPix=false){
   // Congela o horário confirmado antes de qualquer operação assíncrona.
   // Alterações na tela durante a espera não modificam este pedido.
   const chosenTime=selSlot;
+  const wantsPix=document.getElementById('bkPayPix').checked;
   if(!name)return fail('Informe seu nome.');
   if(!phone)return fail('Informe um WhatsApp válido com DDD.');
   savingBk=true;
@@ -1025,7 +1036,9 @@ async function submitBooking(openPix=false){
   if(!isBookableWeekDate(date)){savingBk=false;fillDates();renderSlots();return fail('A semana mudou. Selecione uma data disponível da nova semana.');}
   const bk={id:newBkId(),rev:0,lockStart:takenKeysFor(date,chosenTime,s.dur)[0]?.split('_')[1]||chosenTime,createdAt:Date.now(),serviceId:s.id,service:s.name,price:s.price,dur:s.dur,date,time:chosenTime,name,phone};
   if(gate===1)bk.paymentStatus='pending';
-  let waWin=null;if(gate===0&&!openPix)try{waWin=window.open('about:blank','_blank');}catch(e){}
+  // Intenção declarada, não pagamento recebido: não altera status, financeiro ou travas.
+  if(gate===0&&wantsPix)bk.pixIntent=true;
+  let waWin=null;if(gate===0&&!wantsPix)try{waWin=window.open('about:blank','_blank');}catch(e){}
   const slotV={id:bk.id,date:bk.date,time:bk.time,dur:bk.dur,createdAt:bk.createdAt};
   const upd={['slots/'+bk.id]:slotV,['bookings/'+bk.id]:bk};
   if(gate===1)upd['pixPending/'+phone]=bk.id;
@@ -1077,7 +1090,8 @@ async function submitBooking(openPix=false){
      Não enviar nomes, agendas ou eventos a serviços externos ao GitHub/Firebase. */
   document.getElementById('bookingForm').classList.add('hidden');
   document.getElementById('bookingDone').classList.remove('hidden');
-  setupOptionalPix(bk,openPix===true);
+  document.getElementById('optionalPix').classList.toggle('hidden',bk.pixIntent!==true);
+  setupOptionalPix(bk,bk.pixIntent===true);
   document.getElementById('bookingDone').scrollIntoView({behavior:'smooth',block:'center'});
 }
 function resetBooking(){
@@ -1086,6 +1100,7 @@ function resetBooking(){
   document.getElementById('bookingDone').classList.add('hidden');
   document.getElementById('bookingForm').classList.remove('hidden');
   document.getElementById('bkName').value='';document.getElementById('bkPhone').value='';
+  document.getElementById('bkPayLocal').checked=true;
   document.getElementById('bkDate').value='';fillDates();renderSlots();refreshFormPix();
 }
 
@@ -1991,6 +2006,7 @@ async function previewRetentionReport(){
 
 /* ============ INIT ============ */
 document.getElementById('bkService').addEventListener('change',()=>{fillDates();renderSlots();updateFormPixPrice();});
+document.querySelectorAll('input[name="bkPayment"]').forEach(el=>el.addEventListener('change',refreshFormPix));
 document.getElementById('bkPhone').addEventListener('input',refreshFormPix);
 document.getElementById('bkPhone').addEventListener('change',()=>{if(normalizeClientPhone(document.getElementById('bkPhone').value)!==formPixRequestedPhone)refreshFormPix();});
 refreshFormPix();
