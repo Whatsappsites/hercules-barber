@@ -189,6 +189,8 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <div id="bkError"></div>
       <br>
       <button class="btn btn-gold" style="width:100%" onclick="submitBooking()">CONFIRMAR AGENDAMENTO</button>
+      <button type="button" class="btn btn-outline" style="width:100%;margin-top:10px" onclick="submitBooking(true)">Pix</button>
+      <p style="color:var(--muted);font-size:12px;text-align:center;margin-top:6px">Opcional: confirma o horário e exibe a chave Pix para pagamento antecipado.</p>
     </div>
 
     <div class="booking-wrap hidden" id="pixResult"></div>
@@ -197,6 +199,10 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <h2 style="margin:14px 0 6px">Agendamento <span class="gold-text">Confirmado!</span></h2>
       <p id="doneMsg" style="color:var(--muted);margin-bottom:24px"></p>
       <a class="btn btn-gold" id="doneWa" target="_blank" rel="noopener">SE O WHATSAPP NÃO ABRIR, TOQUE AQUI</a>
+      <details id="optionalPix" style="text-align:left;border:1px solid var(--line);border-radius:8px;padding:12px;margin-top:14px">
+        <summary style="cursor:pointer;color:var(--gold);font-weight:600">Pix</summary>
+        <div id="optionalPixContent" aria-live="polite"></div>
+      </details>
       <br><br>
       <a href="#" onclick="resetBooking();return false" style="font-size:14px">Fazer novo agendamento</a>
     </div>
@@ -489,6 +495,10 @@ function bookingDateBR(date){return String(date||'').split('-').reverse().join('
 function bookingNoticeText(kind,old,next){
   const header='💈 *HÉRCULES BARBER*\n\nOlá, '+old.name+'! ';
   const service='\n\n✂️ Serviço: '+old.service;
+  if(kind==='noshow'){
+    if(next===2)return header+'Identificamos novamente o não comparecimento ao seu horário agendado.\n\nDevido à reincidência, seu acesso ao agendamento online foi bloqueado por tempo indeterminado.\n\nPara solicitar a liberação, entre em contato diretamente com o barbeiro.\n\nAgradecemos pela compreensão!';
+    return header+'Identificamos que você não compareceu ao seu horário agendado.\n\nDevido ao não comparecimento, seus próximos agendamentos deverão ser realizados mediante pagamento antecipado via Pix.\n\nContamos com sua compreensão e colaboração para mantermos nossa agenda organizada.\n\nObrigado pela compreensão!';
+  }
   if(kind==='cancel')return header+'Informamos que seu agendamento foi cancelado.'+service+
     '\n📅 Data: '+bookingDateBR(old.date)+'\n🕒 Horário: '+old.time+
     '\n\nPedimos desculpas pelo inconveniente. Você poderá realizar um novo agendamento pelo nosso site.\n\nhttps://whatsappsites.github.io/hercules-barber/#agendar\n\nAgradecemos pela compreensão!';
@@ -513,7 +523,7 @@ function showBookingNotice(kind,old,next,w,version){
   if(area){
     area.replaceChildren();area.classList.remove('hidden');
     const p=document.createElement('p');
-    p.textContent=(kind==='cancel'?'Agendamento cancelado.':'Agendamento remarcado.')+(url==='#'?' WhatsApp do cliente inválido.':' Avise o cliente pelo WhatsApp.');area.appendChild(p);
+    p.textContent=(kind==='noshow'?'Falta registrada. '+(next===2?'Cliente bloqueado.':'Pix obrigatório nos próximos agendamentos.'):kind==='cancel'?'Agendamento cancelado.':'Agendamento remarcado.')+(url==='#'?' WhatsApp do cliente inválido.':' Avise o cliente pelo WhatsApp.');area.appendChild(p);
     if(url!=='#'){
       const a=document.createElement('a');a.className='btn btn-gold';a.style.cssText='padding:8px 14px;font-size:13px;margin:8px 8px 0 0';a.href=url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='ABRIR MENSAGEM NO WHATSAPP';area.appendChild(a);
     }
@@ -793,6 +803,37 @@ function showPixResult(b,key){
   const back=document.createElement('button');back.className='btn btn-outline';back.textContent='Voltar';back.onclick=resetBooking;el.append(back);
   document.getElementById('bookingForm').classList.add('hidden');el.classList.remove('hidden');el.scrollIntoView({behavior:'smooth',block:'center'});
 }
+// Pix voluntário: só depois da confirmação normal, sem nova gravação ou pendência.
+let optionalPixBooking=null,optionalPixGeneration=0;
+function clearOptionalPix(){
+  optionalPixBooking=null;optionalPixGeneration++;
+  const details=document.getElementById('optionalPix');details.open=false;
+  document.getElementById('optionalPixContent').replaceChildren();
+}
+function setupOptionalPix(b,open){
+  clearOptionalPix();optionalPixBooking=b;
+  const details=document.getElementById('optionalPix');
+  details.ontoggle=()=>{if(details.open&&optionalPixBooking===b)loadOptionalPix(b);};
+  if(open){details.open=true;loadOptionalPix(b);}
+}
+async function loadOptionalPix(b){
+  if(optionalPixBooking!==b)return;
+  const generation=++optionalPixGeneration,el=document.getElementById('optionalPixContent');
+  el.textContent='Consultando chave Pix…';
+  try{
+    const key=await readDb('/pixConfig/key');
+    if(generation!==optionalPixGeneration||optionalPixBooking!==b)return;
+    el.replaceChildren();
+    if(typeof key!=='string'||!key.trim())throw new Error('Pix indisponível');
+    const info=document.createElement('p');info.textContent='Pagamento antecipado opcional: R$ '+Number(b.price).toFixed(2).replace('.',',')+'. Seu horário já está confirmado.';el.append(info);
+    const lab=document.createElement('label');lab.textContent='Chave Pix';lab.htmlFor='optionalPixKey';el.append(lab);
+    const inp=document.createElement('input');inp.id='optionalPixKey';inp.readOnly=true;inp.value=key;el.append(inp);
+    const copy=document.createElement('button');copy.type='button';copy.className='btn btn-outline';copy.style.cssText='margin:8px 0;width:100%';copy.textContent='Copiar chave Pix';
+    copy.onclick=async()=>{try{await navigator.clipboard.writeText(key);copy.textContent='Chave copiada';}catch(e){inp.focus();inp.select();inp.setSelectionRange(0,inp.value.length);try{if(document.execCommand('copy')){copy.textContent='Chave copiada';return;}}catch(_){}alert('Copie a chave selecionada.');}};el.append(copy);
+    const wa=document.createElement('a');wa.className='btn btn-outline';wa.style.cssText='width:100%;text-align:center';wa.target='_blank';wa.rel='noopener';wa.textContent='Enviar comprovante pelo WhatsApp';wa.href=waLink('Olá! Fiz o agendamento '+b.name+' — '+b.service+' — '+bookingDateBR(b.date)+' às '+b.time+' (R$ '+Number(b.price).toFixed(2).replace('.',',')+'). Vou enviar o comprovante Pix para conferência.');el.append(wa);
+    const note=document.createElement('p');note.style.cssText='font-size:12px;color:var(--muted);margin-top:8px';note.textContent='Confira o destinatário no banco. O pagamento será conferido pelo barbeiro. Se preferir, pague normalmente no estabelecimento.';el.append(note);
+  }catch(e){if(generation===optionalPixGeneration&&optionalPixBooking===b)el.textContent='Pix indisponível no momento. Seu agendamento continua confirmado. Você pode pagar na barbearia.';}
+}
 let clientControlBusy=false;
 async function renderClientControl(){
   const el=document.getElementById('tab-cl'),version=adminSessionVersion;if(!admOk||!adminTok)return;
@@ -812,7 +853,7 @@ async function renderClientControl(){
       <details style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0"><summary style="cursor:pointer;color:var(--gold);font-weight:600">+ Adicionar restrição manualmente</summary><label for="clientManualPhone">WhatsApp com DDD</label><input id="clientManualPhone" type="tel" placeholder="(00) 90000-0000" maxlength="20"><button type="button" class="btn btn-outline" id="clientManualFind" style="margin-top:8px;padding:9px 15px">Localizar ou adicionar</button></details>
       <details style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0"><summary style="cursor:pointer;color:var(--gold);font-weight:600">Configurar chave Pix</summary><label for="clientPixKey">Chave Pix (preferencialmente aleatória)</label><input id="clientPixKey" maxlength="140"><button class="btn btn-outline" id="saveClientPix" style="margin-top:8px">Salvar chave Pix</button></details>`;
     el.querySelector('#clientPixKey').value=typeof key==='string'?key:'';
-    el.querySelector('#saveClientPix').onclick=async()=>{if(!admOk||!adminTok||clientControlBusy)return;const v=el.querySelector('#clientPixKey').value.trim();if(!v||v.length>140)return alert('Informe uma chave Pix válida.');if(!confirm('Salvar esta chave para os clientes restritos? Confira se ela pertence à conta correta.'))return;clientControlBusy=true;try{checkSession(version);await dbPatch({'pixConfig/key':v});checkSession(version);alert('Chave salva.');}catch(e){netErr(e);}finally{clientControlBusy=false;}};
+    el.querySelector('#saveClientPix').onclick=async()=>{if(!admOk||!adminTok||clientControlBusy)return;const v=el.querySelector('#clientPixKey').value.trim();if(!v||v.length>140)return alert('Informe uma chave Pix válida.');if(!confirm('Salvar esta chave para os pagamentos Pix antecipados? Confira se ela pertence à conta correta.'))return;clientControlBusy=true;try{checkSession(version);await dbPatch({'pixConfig/key':v});checkSession(version);alert('Chave salva.');}catch(e){netErr(e);}finally{clientControlBusy=false;}};
     const clients=new Map();Object.entries(data||{}).forEach(([phone,r])=>{if(r&&normalizeClientPhone(phone)===phone)clients.set(phone,{...r,phone});});
     // Mantém a mesma origem de clientes; escolhe o nome do agendamento mais recente.
     [...bookings].sort((a,b)=>Number(a.createdAt||0)-Number(b.createdAt||0)).forEach(b=>{const n=normalizeClientPhone(b.phone);if(n){const c=clients.get(n)||{phone:n,level:0,count:0};c.name=b.name;clients.set(n,c);}});
@@ -858,12 +899,15 @@ async function markNoShow(id){
   if(!admOk||!adminTok||clientControlBusy||adminBookingEdit)return;
   if(!confirm('Registrar falta sem aviso? Primeira falta exige Pix; segunda bloqueia. Uma falta justificada não deve ser registrada.'))return;
   clientControlBusy=true;adminBookingEdit=true;const version=adminSessionVersion;
+  const noticeWin=bookNoticeWindow();let recorded=false;
   try{const map=await bkMap();const pair=Object.entries(map).find(([,b])=>String(b.id)===String(id));if(!pair)throw new Error('Agendamento ausente.');const [k,b]=pair;
     if(b.done||b.noShow||b.paymentStatus==='pending'||new Date(b.date+'T'+b.time+':00').getTime()+Number(b.dur)*60000>Date.now())throw new Error('Agendamento não elegível.');
     const phone=normalizeClientPhone(b.phone);if(!phone)throw new Error('Telefone inválido.');const old=await readDb('/clientControl/'+phone);checkSession(version);
     const level=(old?.count||0)>=1||old?.level===2?2:1;
-    await dbPatch({['bookings/'+k]:{...b,noShow:true,rev:(Number(b.rev)||0)+1},['clientControl/'+phone]:nextClientRecord(old,level,'Não compareceu',b.id)});checkSession(version);bookings=await getBk();checkSession(version);renderTabAg();
-  }catch(e){alert('Falta não confirmada: '+e.message+' Confira a agenda antes de repetir.');}finally{clientControlBusy=false;adminBookingEdit=false;}
+    await dbPatch({['bookings/'+k]:{...b,noShow:true,rev:(Number(b.rev)||0)+1},['clientControl/'+phone]:nextClientRecord(old,level,'Não compareceu',b.id)});recorded=true;
+    checkSession(version);showBookingNotice('noshow',{...b,phone},level,noticeWin,version);
+    bookings=await getBk();checkSession(version);renderTabAg();
+  }catch(e){if(!recorded){closeNoticeWindow(noticeWin);alert('Falta não confirmada: '+e.message+' Confira a agenda antes de repetir.');}else if(version!==adminSessionVersion||!admOk){closeNoticeWindow(noticeWin);}else{alert('Falta registrada. Não foi possível atualizar o painel. Atualize a agenda antes de continuar.');}}finally{clientControlBusy=false;adminBookingEdit=false;}
 }
 async function confirmClientPix(id){
   if(!admOk||!adminTok||clientControlBusy||adminBookingEdit)return;
@@ -874,13 +918,13 @@ async function confirmClientPix(id){
     if(b.paymentStatus!=='pending'||b.price!==seen.price||b.date!==seen.date||b.time!==seen.time||new Date(b.date+'T'+b.time+':00').getTime()<=Date.now())throw new Error('Reserva alterada ou horário já passou. Combine a solução manualmente.');
     const [pointer,level]=await Promise.all([readDb('/pixPending/'+b.phone),readClientLevel(b.phone)]);checkSession(version);if(pointer!==String(b.id)||level===2)throw new Error('Reserva ou restrição alterada.');
     await dbPatch({['bookings/'+k]:{...b,paymentStatus:'paid',paidAt:Date.now(),rev:(Number(b.rev)||0)+1},['pixPending/'+b.phone]:null});checkSession(version);bookings=await getBk();checkSession(version);renderTabAg();
-    if(confirm('Pagamento confirmado. Abrir WhatsApp para avisar o cliente?'))window.open(waClient(b.phone,'Pagamento recebido! Seu horário está confirmado: '+bookingDateBR(b.date)+' às '+b.time+'. Até breve!'),'_blank','noopener');
+    if(confirm('Pagamento confirmado. Abrir WhatsApp para avisar o cliente?'))window.open(waClient(b.phone,'Pagamento recebido! Seu horário está confirmado: '+bookingDateBR(b.date)+' às '+b.time+'.\n\nConto com a sua pontualidade para mantermos a agenda fluindo bem durante o dia.\n\nAté breve!'),'_blank','noopener');
   }catch(e){alert('Pagamento não confirmado: '+e.message+' Confira antes de repetir.');}finally{clientControlBusy=false;adminBookingEdit=false;}
 }
 
 /* ============ BOOKING ============ */
 let savingBk=false;
-async function submitBooking(){
+async function submitBooking(openPix=false){
   if(savingBk)return;
   const err=document.getElementById('bkError');err.innerHTML='';
   const sid=document.getElementById('bkService').value;
@@ -938,7 +982,7 @@ async function submitBooking(){
   if(!isBookableWeekDate(date)){savingBk=false;fillDates();renderSlots();return fail('A semana mudou. Selecione uma data disponível da nova semana.');}
   const bk={id:newBkId(),rev:0,lockStart:takenKeysFor(date,chosenTime,s.dur)[0]?.split('_')[1]||chosenTime,createdAt:Date.now(),serviceId:s.id,service:s.name,price:s.price,dur:s.dur,date,time:chosenTime,name,phone};
   if(gate===1)bk.paymentStatus='pending';
-  let waWin=null;if(gate===0)try{waWin=window.open('about:blank','_blank');}catch(e){}
+  let waWin=null;if(gate===0&&!openPix)try{waWin=window.open('about:blank','_blank');}catch(e){}
   const slotV={id:bk.id,date:bk.date,time:bk.time,dur:bk.dur,createdAt:bk.createdAt};
   const upd={['slots/'+bk.id]:slotV,['bookings/'+bk.id]:bk};
   if(gate===1)upd['pixPending/'+phone]=bk.id;
@@ -990,9 +1034,11 @@ async function submitBooking(){
      Não enviar nomes, agendas ou eventos a serviços externos ao GitHub/Firebase. */
   document.getElementById('bookingForm').classList.add('hidden');
   document.getElementById('bookingDone').classList.remove('hidden');
+  setupOptionalPix(bk,openPix===true);
   document.getElementById('bookingDone').scrollIntoView({behavior:'smooth',block:'center'});
 }
 function resetBooking(){
+  clearOptionalPix();
   document.getElementById('pixResult').classList.add('hidden');document.getElementById('pixResult').replaceChildren();
   document.getElementById('bookingDone').classList.add('hidden');
   document.getElementById('bookingForm').classList.remove('hidden');
@@ -1075,6 +1121,7 @@ async function adminLogin(){
 }
 function adminLogout(){
   clearBookingNotice();
+  clearOptionalPix();
   document.getElementById('pixResult').replaceChildren();document.getElementById('pixResult').classList.add('hidden');document.getElementById('bookingForm').classList.remove('hidden');
   // Ocultar o painel não basta: remover também nomes/telefones do DOM e memória.
   adminSessionVersion++;admOk=false;adminTok=null;adminRef=null;adminExp=0;authRefresh=null;
@@ -1160,7 +1207,7 @@ function renderTabAg(){
       +'<select onchange="changeService(\''+b.id+'\',this.value)" title="Trocar serviço" style="background:#1e1e1e;color:var(--gold);border:1px solid #444;border-radius:8px;padding:8px;font-size:13px;max-width:100%">'
       +svcOk().map(x=>'<option value="'+x.id+'" '+(String(x.id)===String(b.serviceId)?'selected':'')+'>'+esc(x.name)+' · R$'+Number(x.price)+'</option>').join('')
       +'</select>'
-      +'<a class="btn btn-outline" style="padding:7px 14px;font-size:13px" target="_blank" href="'+waClient(b.phone,'Olá '+b.name+'! Aqui é do Hércules Barber. Seu horário está confirmado para '+b.date.split('-').reverse().join('/')+' às '+b.time+'. Qualquer imprevisto, por favor, me avise com antecedência!')+'">WhatsApp</a>'
+      +'<a class="btn btn-outline" style="padding:7px 14px;font-size:13px" target="_blank" href="'+waClient(b.phone,'Olá '+b.name+'! Aqui é do Hércules Barber. Seu horário está confirmado para '+b.date.split('-').reverse().join('/')+' às '+b.time+'. Qualquer imprevisto, por favor, me avise com antecedência!\n\nConto com a sua pontualidade para mantermos a agenda fluindo bem durante o dia.')+'">WhatsApp</a>'
       +(podeConfirmar?'<button class="btn" style="padding:7px 14px;font-size:13px;border-color:#2ecc71;color:#2ecc71" onclick="doneBk(\''+b.id+'\')">✅ Confirmar corte</button>':'')
       +'<button class="btn btn-outline" style="padding:7px 14px;font-size:13px" onclick="reschedule(\''+b.id+'\')">Remarcar</button>'
       +'<button class="btn btn-danger" onclick="cancelBk(\''+b.id+'\')">Cancelar</button></div></div>';
