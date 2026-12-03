@@ -96,6 +96,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}
 th{text-align:left;color:var(--gold);padding:10px;border-bottom:1px solid var(--line);font-size:12px;text-transform:uppercase;letter-spacing:.5px}
 td{padding:10px;border-bottom:1px solid #2e2e2e}
 .badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600;background:rgba(184,137,79,.15);color:var(--gold);border:1px solid rgba(184,137,79,.35)}
+.badge.pix-intent{display:inline-block;margin-top:5px;padding:5px 10px;border-radius:6px;border:1px solid rgba(209,169,111,.65);border-left:3px solid var(--gold-light);background:rgba(184,137,79,.22);color:#F3D09B;font-size:13px;font-weight:800;line-height:1.45;max-width:100%;overflow-wrap:anywhere}
 .row-flex{display:flex;gap:12px;flex-wrap:wrap}
 .row-flex>*{flex:1;min-width:140px}
 .day-check{display:flex;align-items:center;gap:8px;padding:8px 0;color:var(--text);font-size:14px}
@@ -820,7 +821,7 @@ function showPixResult(b,key){
   document.getElementById('bookingForm').classList.add('hidden');el.classList.remove('hidden');el.scrollIntoView({behavior:'smooth',block:'center'});
 }
 // Pix voluntário: consulta pública e cópia independentes da gravação de agendamento.
-let formPixGeneration=0,formPixTimer=null,formPixPhone='',formPixRequestedPhone=null;
+let formPixGeneration=0,formPixTimer=null,formPixPhone='',formPixRequestedPhone=null,formPixCopied=null;
 function updateFormPixPrice(){
   const s=svc(document.getElementById('bkService').value);
   document.getElementById('formPixPrice').textContent=s&&Number.isFinite(Number(s.price))?'Valor: R$ '+Number(s.price).toFixed(2).replace('.',','):'';
@@ -829,7 +830,7 @@ function refreshFormPix(){
   clearTimeout(formPixTimer);
   const gen=++formPixGeneration,phone=normalizeClientPhone(document.getElementById('bkPhone').value);
   const panel=document.getElementById('formPix'),area=document.getElementById('formPixKeyArea'),inp=document.getElementById('formPixKey'),status=document.getElementById('formPixStatus');
-  formPixRequestedPhone=phone;formPixPhone='';inp.value='';area.classList.add('hidden');panel.classList.remove('hidden');
+  formPixRequestedPhone=phone;formPixPhone='';formPixCopied=null;inp.value='';area.classList.add('hidden');panel.classList.remove('hidden');
   const selected=document.getElementById('bkPayPix').checked;
   document.getElementById('formPixDetails').classList.toggle('hidden',!selected);
   document.getElementById('formPixCopy').textContent='Copiar chave Pix';updateFormPixPrice();
@@ -852,8 +853,10 @@ function refreshFormPix(){
 async function copyFormPix(){
   const inp=document.getElementById('formPixKey'),btn=document.getElementById('formPixCopy'),gen=formPixGeneration,key=inp.value;
   if(!key||!formPixPhone||formPixPhone!==normalizeClientPhone(document.getElementById('bkPhone').value))return;
-  try{await navigator.clipboard.writeText(key);if(gen===formPixGeneration)btn.textContent='Chave copiada';}
-  catch(e){if(gen!==formPixGeneration)return;inp.focus();inp.select();inp.setSelectionRange(0,inp.value.length);try{if(document.execCommand('copy')){btn.textContent='Chave copiada';return;}}catch(_){}alert('Copie a chave selecionada.');}
+  const phone=formPixPhone;
+  const copied=()=>{if(gen===formPixGeneration&&document.getElementById('bkPayPix').checked&&phone===normalizeClientPhone(document.getElementById('bkPhone').value)&&inp.value===key){formPixCopied={gen,phone,key};btn.textContent='Chave copiada';}};
+  try{await navigator.clipboard.writeText(key);copied();}
+  catch(e){if(gen!==formPixGeneration)return;inp.focus();inp.select();inp.setSelectionRange(0,inp.value.length);try{if(document.execCommand('copy')){copied();return;}}catch(_){}alert('Copie a chave selecionada.');}
 }
 // A opção também permanece disponível após a confirmação normal, sem nova gravação.
 let optionalPixBooking=null,optionalPixGeneration=0;
@@ -940,7 +943,7 @@ function decorateBookingCards(box){
   box.querySelectorAll('[data-bkid]').forEach(card=>{const b=bookings.find(x=>String(x.id)===card.dataset.bkid);if(!b)return;
     const pending=b.paymentStatus==='pending',paid=b.paymentStatus==='paid',missed=b.noShow===true;
     if(pending||paid||missed){const tag=document.createElement('span');tag.className='badge';tag.textContent=missed?'Não compareceu':pending?'Aguardando Pix — não confirmado':'Pix recebido';card.firstElementChild.append(document.createElement('br'),tag);}
-    if(b.pixIntent===true&&!pending&&!paid){const tag=document.createElement('span');tag.className='badge';tag.textContent='📱 Cliente escolheu Pix antecipado';card.firstElementChild.append(document.createElement('br'),tag);}
+    if(b.pixIntent===true&&!pending&&!paid){const tag=document.createElement('span');tag.className='badge pix-intent';tag.textContent='📱 Pix antecipado escolhido';card.firstElementChild.append(document.createElement('br'),tag);}
     if(pending||missed||paid)card.querySelectorAll('select').forEach(e=>e.remove());
     if(pending||missed){card.querySelectorAll('button').forEach(e=>{if(missed||!e.textContent.includes('Cancelar'))e.remove();});card.querySelectorAll('a').forEach(e=>e.remove());}
     const add=(text,fn)=>{const e=document.createElement('button');e.className='btn btn-outline';e.style.cssText='padding:7px 14px;font-size:13px';e.textContent=text;e.onclick=fn;card.append(e);};
@@ -977,6 +980,11 @@ async function confirmClientPix(id){
 
 /* ============ BOOKING ============ */
 let savingBk=false;
+// Redirecionamento na mesma aba: evita bloqueio de popup após chamadas assíncronas.
+function openBookingWhatsApp(url){
+  if(typeof url!=='string'||!url.startsWith('https://wa.me/'))return;
+  try{window.location.assign(url);}catch(e){/* O link manual permanece disponível. */}
+}
 async function submitBooking(){
   if(savingBk)return;
   const err=document.getElementById('bkError');err.innerHTML='';
@@ -995,6 +1003,8 @@ async function submitBooking(){
   // Alterações na tela durante a espera não modificam este pedido.
   const chosenTime=selSlot;
   const wantsPix=document.getElementById('bkPayPix').checked;
+  const copiedPix=wantsPix&&formPixCopied!==null&&formPixCopied.gen===formPixGeneration&&formPixCopied.phone===phone&&formPixCopied.key===document.getElementById('formPixKey').value;
+  const autoWhatsApp=!wantsPix||copiedPix;
   if(!name)return fail('Informe seu nome.');
   if(!phone)return fail('Informe um WhatsApp válido com DDD.');
   savingBk=true;
@@ -1038,7 +1048,6 @@ async function submitBooking(){
   if(gate===1)bk.paymentStatus='pending';
   // Intenção declarada, não pagamento recebido: não altera status, financeiro ou travas.
   if(gate===0&&wantsPix)bk.pixIntent=true;
-  let waWin=null;if(gate===0&&!wantsPix)try{waWin=window.open('about:blank','_blank');}catch(e){}
   const slotV={id:bk.id,date:bk.date,time:bk.time,dur:bk.dur,createdAt:bk.createdAt};
   const upd={['slots/'+bk.id]:slotV,['bookings/'+bk.id]:bk};
   if(gate===1)upd['pixPending/'+phone]=bk.id;
@@ -1060,7 +1069,6 @@ async function submitBooking(){
     }catch(_){}
   }
   if(!accepted){
-    if(waWin)try{waWin.close();}catch(_){}
     savingBk=false;
     try{
       const fresh=await getBk();
@@ -1085,7 +1093,7 @@ async function submitBooking(){
   document.getElementById('doneMsg').innerHTML='<b style="color:var(--gold)">'+esc(s.name)+'</b> · '+date.split('-').reverse().join('/')+' às <b>'+chosenTime+'</b><br>Cliente: '+esc(name);
   const wa=waLink(msg);
   document.getElementById('doneWa').href=wa;
-  if(waWin){try{waWin.location.href=wa;}catch(e){waWin=null;}} /* abre o WhatsApp com a confirmação automaticamente */
+  document.getElementById('doneWa').textContent=autoWhatsApp?'SE O WHATSAPP NÃO ABRIR, TOQUE AQUI':'ABRIR WHATSAPP';
   /* Avisos no navegador do barbeiro continuam disponíveis com o painel aberto.
      Não enviar nomes, agendas ou eventos a serviços externos ao GitHub/Firebase. */
   document.getElementById('bookingForm').classList.add('hidden');
@@ -1093,6 +1101,8 @@ async function submitBooking(){
   document.getElementById('optionalPix').classList.toggle('hidden',bk.pixIntent!==true);
   setupOptionalPix(bk,bk.pixIntent===true);
   document.getElementById('bookingDone').scrollIntoView({behavior:'smooth',block:'center'});
+  // Só clientes liberados chegam aqui; uma pendência obrigatória não é confirmação.
+  if(autoWhatsApp)openBookingWhatsApp(wa);
 }
 function resetBooking(){
   clearOptionalPix();
