@@ -799,20 +799,41 @@ async function renderClientControl(){
   el.innerHTML='<h3>Controle de clientes</h3><p>Carregando…</p>';
   try{
     const [data,key]=await Promise.all([readDb('/clientControl'),readDb('/pixConfig/key')]);checkSession(version);if(!admOk)return;
-    el.innerHTML='<h3>Controle de clientes</h3><p style="color:var(--muted)">Somente clientes com restrição de nível 1 verão o Pix. O histórico permanece após a liberação.</p><label>Chave Pix (preferencialmente aleatória)</label><input id="clientPixKey" maxlength="140"><button class="btn btn-outline" id="saveClientPix">Salvar chave Pix</button><label>WhatsApp com DDD</label><input id="clientSearch" placeholder="Pesquisar nome ou telefone"><div id="clientList"></div>';
+    el.innerHTML=`<h3>Controle de clientes</h3>
+      <p style="color:var(--muted);margin:8px 0 14px">Somente clientes restritos aparecem na lista inicial. O histórico permanece após a liberação.</p>
+      <div class="row-flex" style="gap:10px;margin-bottom:14px">
+        <div class="card" style="padding:12px"><span style="color:var(--muted);font-size:13px">Pix obrigatório</span><strong id="clientPixCount" style="display:block;color:var(--gold);font-size:24px">0</strong></div>
+        <div class="card" style="padding:12px"><span style="color:var(--muted);font-size:13px">Bloqueados</span><strong id="clientBlockedCount" style="display:block;color:#e05c5c;font-size:24px">0</strong></div>
+      </div>
+      <label for="clientSearch">Pesquisar cliente</label><input id="clientSearch" placeholder="Nome ou WhatsApp com DDD" autocomplete="off">
+      <label for="clientFilter">Filtrar restrições</label><select id="clientFilter"><option value="all">Todos os restritos (busca inclui liberados)</option><option value="1">Pix obrigatório</option><option value="2">Bloqueados</option></select>
+      <div id="clientList" aria-live="polite"></div>
+      <div id="clientPages" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 18px" class="hidden"><button type="button" class="btn btn-outline" id="clientPrev" style="padding:8px 12px">Anterior</button><span id="clientPageInfo" style="font-size:13px;color:var(--muted)"></span><button type="button" class="btn btn-outline" id="clientNext" style="padding:8px 12px">Próxima</button></div>
+      <details style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0"><summary style="cursor:pointer;color:var(--gold);font-weight:600">+ Adicionar restrição manualmente</summary><label for="clientManualPhone">WhatsApp com DDD</label><input id="clientManualPhone" type="tel" placeholder="(00) 90000-0000" maxlength="20"><button type="button" class="btn btn-outline" id="clientManualFind" style="margin-top:8px;padding:9px 15px">Localizar ou adicionar</button></details>
+      <details style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0"><summary style="cursor:pointer;color:var(--gold);font-weight:600">Configurar chave Pix</summary><label for="clientPixKey">Chave Pix (preferencialmente aleatória)</label><input id="clientPixKey" maxlength="140"><button class="btn btn-outline" id="saveClientPix" style="margin-top:8px">Salvar chave Pix</button></details>`;
     el.querySelector('#clientPixKey').value=typeof key==='string'?key:'';
     el.querySelector('#saveClientPix').onclick=async()=>{if(!admOk||!adminTok||clientControlBusy)return;const v=el.querySelector('#clientPixKey').value.trim();if(!v||v.length>140)return alert('Informe uma chave Pix válida.');if(!confirm('Salvar esta chave para os clientes restritos? Confira se ela pertence à conta correta.'))return;clientControlBusy=true;try{checkSession(version);await dbPatch({'pixConfig/key':v});checkSession(version);alert('Chave salva.');}catch(e){netErr(e);}finally{clientControlBusy=false;}};
-    const clients=new Map();Object.entries(data||{}).forEach(([phone,r])=>{if(normalizeClientPhone(phone)===phone)clients.set(phone,{...r,phone});});
-    bookings.forEach(b=>{const n=normalizeClientPhone(b.phone);if(n){const c=clients.get(n)||{phone:n,level:0,count:0};c.name=b.name;clients.set(n,c);}});
-    const search=el.querySelector('#clientSearch'),list=el.querySelector('#clientList');
-    const paint=()=>{list.replaceChildren();const q=search.value.trim().toLowerCase(),digits=normalizeClientPhone(q);let entries=[...clients.values()].filter(c=>!q||c.phone.includes(q.replace(/\D/g,'')||'__')||String(c.name||'').toLowerCase().includes(q));
-      if(digits&&!clients.has(digits))entries.unshift({phone:digits,level:0,count:0});
+    const clients=new Map();Object.entries(data||{}).forEach(([phone,r])=>{if(r&&normalizeClientPhone(phone)===phone)clients.set(phone,{...r,phone});});
+    // Mantém a mesma origem de clientes; escolhe o nome do agendamento mais recente.
+    [...bookings].sort((a,b)=>Number(a.createdAt||0)-Number(b.createdAt||0)).forEach(b=>{const n=normalizeClientPhone(b.phone);if(n){const c=clients.get(n)||{phone:n,level:0,count:0};c.name=b.name;clients.set(n,c);}});
+    const search=el.querySelector('#clientSearch'),list=el.querySelector('#clientList'),filter=el.querySelector('#clientFilter'),pages=el.querySelector('#clientPages'),prev=el.querySelector('#clientPrev'),next=el.querySelector('#clientNext'),pageInfo=el.querySelector('#clientPageInfo');
+    const all=[...clients.values()];el.querySelector('#clientPixCount').textContent=all.filter(c=>c.level===1).length;el.querySelector('#clientBlockedCount').textContent=all.filter(c=>c.level===2).length;
+    let page=0;const pageSize=10;
+    const fold=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+    const paint=()=>{list.replaceChildren();const raw=search.value.trim(),q=fold(raw),digits=normalizeClientPhone(raw),phoneQuery=/^[+()0-9\s.-]+$/.test(raw)?raw.replace(/\D/g,''):'';
+      let entries=all.filter(c=>{if(filter.value!=='all'&&c.level!==Number(filter.value))return false;if(!q)return c.level===1||c.level===2;return fold(c.name).includes(q)||(phoneQuery&&(c.phone.includes(phoneQuery)||('55'+c.phone).includes(phoneQuery)))||(digits&&c.phone===digits);});
+      if(digits&&!clients.has(digits)&&filter.value==='all')entries.unshift({phone:digits,level:0,count:0});
       entries.sort((a,b)=>b.level-a.level||a.phone.localeCompare(b.phone));
-      for(const c of entries){const card=document.createElement('div');card.className='card';card.style.cssText='padding:15px;margin:10px 0';const title=document.createElement('p');title.textContent=(c.name?c.name+' — ':'')+c.phone+' | '+levelLabel(c.level)+' | Faltas: '+c.count;card.append(title);
-        const sel=document.createElement('select');[0,1,2].forEach(i=>{const o=document.createElement('option');o.value=i;o.textContent=levelLabel(i);sel.append(o);});sel.value=c.level;card.append(sel);
+      const total=Math.ceil(entries.length/pageSize);page=Math.max(0,Math.min(page,Math.max(0,total-1)));
+      for(const c of entries.slice(page*pageSize,(page+1)*pageSize)){const card=document.createElement('div');card.className='card';card.style.cssText='padding:15px;margin:10px 0';const title=document.createElement('p');title.textContent=(c.name?c.name+' — ':'')+c.phone+' | '+levelLabel(c.level)+' | Faltas: '+c.count;card.append(title);
+        const sel=document.createElement('select');[0,1,2].forEach(i=>{const o=document.createElement('option');o.value=i;o.textContent=levelLabel(i);sel.append(o);});sel.value=c.level;sel.setAttribute('aria-label','Restrição de '+c.phone);card.append(sel);
         const save=document.createElement('button');save.className='btn btn-gold';save.textContent='Salvar restrição';save.onclick=()=>changeClientLevel(c.phone,Number(sel.value),c.rev||0);card.append(save);
         const details=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Histórico';details.append(sum);Object.values(c.events||{}).sort((a,b)=>b.at-a.at).forEach(e=>{const line=document.createElement('p');line.textContent=new Date(e.at).toLocaleString('pt-BR')+' — '+e.reason+' — '+levelLabel(e.from)+' → '+levelLabel(e.to);details.append(line);});card.append(details);list.append(card);}
-      if(!entries.length)list.textContent='Nenhum cliente encontrado. Digite o telefone completo para adicionar.';};search.oninput=paint;paint();
+      if(!entries.length){const msg=document.createElement('p');msg.style.cssText='color:var(--muted);padding:14px 0';msg.textContent=q?'Nenhum cliente encontrado neste filtro. Pesquise em Todos os restritos ou digite o telefone completo para adicionar.':'Nenhum cliente com esta restrição. Use a pesquisa para localizar clientes liberados.';list.append(msg);}
+      pages.classList.toggle('hidden',total<=1);prev.disabled=page===0;next.disabled=page>=total-1;pageInfo.textContent=entries.length?'Página '+(page+1)+' de '+total+' · '+entries.length+' cliente(s)':'';
+    };
+    search.oninput=filter.onchange=()=>{page=0;paint();};prev.onclick=()=>{page--;paint();};next.onclick=()=>{page++;paint();};
+    el.querySelector('#clientManualFind').onclick=()=>{const phone=normalizeClientPhone(el.querySelector('#clientManualPhone').value);if(!phone)return alert('Informe um WhatsApp válido com DDD.');filter.value='all';search.value=phone;page=0;paint();search.focus();};paint();
   }catch(e){if(version===adminSessionVersion)el.textContent='Não foi possível carregar o controle de clientes. Abra a aba novamente.';}
 }
 async function changeClientLevel(phone,level,expectedRev){
