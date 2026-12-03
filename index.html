@@ -186,11 +186,20 @@ td{padding:10px;border-bottom:1px solid #2e2e2e}
       <label>Seu WhatsApp</label>
       <input type="tel" id="bkPhone" placeholder="(00) 90000-0000" maxlength="22">
       
+      <div id="formPix" style="border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:18px">
+        <div style="color:var(--gold);font-size:14px;font-weight:700">Pagamento antecipado via Pix (opcional)</div>
+        <p id="formPixPrice" style="font-size:14px;margin-top:4px"></p>
+        <p id="formPixStatus" role="status" aria-live="polite" style="font-size:12px;color:var(--muted);margin-top:6px">Informe seu WhatsApp para visualizar a chave Pix.</p>
+        <div id="formPixKeyArea" class="hidden">
+          <label for="formPixKey" style="margin-top:10px">Chave Pix</label>
+          <input id="formPixKey" type="text" readonly autocomplete="off">
+          <button id="formPixCopy" type="button" class="btn btn-outline" style="width:100%;margin-top:8px" onclick="copyFormPix()">Copiar chave Pix</button>
+          <p style="color:var(--muted);font-size:12px;margin-top:8px">Confirme seu agendamento antes de pagar. Se preferir, pague na barbearia.</p>
+        </div>
+      </div>
       <div id="bkError"></div>
       <br>
       <button class="btn btn-gold" style="width:100%" onclick="submitBooking()">CONFIRMAR AGENDAMENTO</button>
-      <button type="button" class="btn btn-outline" style="width:100%;margin-top:10px" onclick="submitBooking(true)">Pix</button>
-      <p style="color:var(--muted);font-size:12px;text-align:center;margin-top:6px">Opcional: confirma o horário e exibe a chave Pix para pagamento antecipado.</p>
     </div>
 
     <div class="booking-wrap hidden" id="pixResult"></div>
@@ -620,6 +629,7 @@ function renderPublic(){
   document.getElementById('bkService').innerHTML=svcOk().map(s=>
     `<option value="${esc(s.id)}">${esc(s.name)} — R$ ${Number(s.price).toFixed(2).replace('.',',')} (${Number(s.dur)}min)</option>`).join('');
   if(selectedService&&Array.from(document.getElementById('bkService').options).some(o=>o.value===selectedService))document.getElementById('bkService').value=selectedService;
+  updateFormPixPrice();
   fillDates();
   const wa=waLink('Olá! Vim pelo site do Hércules Barber e gostaria de mais informações.');
   document.getElementById('floatWa').href=wa;
@@ -803,7 +813,40 @@ function showPixResult(b,key){
   const back=document.createElement('button');back.className='btn btn-outline';back.textContent='Voltar';back.onclick=resetBooking;el.append(back);
   document.getElementById('bookingForm').classList.add('hidden');el.classList.remove('hidden');el.scrollIntoView({behavior:'smooth',block:'center'});
 }
-// Pix voluntário: só depois da confirmação normal, sem nova gravação ou pendência.
+// Pix voluntário: consulta pública e cópia independentes da gravação de agendamento.
+let formPixGeneration=0,formPixTimer=null,formPixPhone='',formPixRequestedPhone=null;
+function updateFormPixPrice(){
+  const s=svc(document.getElementById('bkService').value);
+  document.getElementById('formPixPrice').textContent=s&&Number.isFinite(Number(s.price))?'Valor: R$ '+Number(s.price).toFixed(2).replace('.',','):'';
+}
+function refreshFormPix(){
+  clearTimeout(formPixTimer);
+  const gen=++formPixGeneration,phone=normalizeClientPhone(document.getElementById('bkPhone').value);
+  const panel=document.getElementById('formPix'),area=document.getElementById('formPixKeyArea'),inp=document.getElementById('formPixKey'),status=document.getElementById('formPixStatus');
+  formPixRequestedPhone=phone;formPixPhone='';inp.value='';area.classList.add('hidden');panel.classList.remove('hidden');
+  document.getElementById('formPixCopy').textContent='Copiar chave Pix';updateFormPixPrice();
+  if(!phone){status.textContent='Informe seu WhatsApp para visualizar a chave Pix.';return;}
+  status.textContent='Consultando Pix…';
+  formPixTimer=setTimeout(async()=>{
+    try{
+      const level=await readClientLevel(phone);
+      if(gen!==formPixGeneration)return;
+      // Clientes restritos continuam no fluxo obrigatório original; bloqueados não recebem chave aqui.
+      if(level!==0){panel.classList.add('hidden');return;}
+      const key=await readDb('/pixConfig/key');
+      if(gen!==formPixGeneration)return;
+      if(typeof key!=='string'||!key.trim())throw new Error('Pix indisponível');
+      inp.value=key;formPixPhone=phone;status.textContent='Se quiser antecipar o pagamento, copie a chave abaixo.';area.classList.remove('hidden');
+    }catch(e){if(gen===formPixGeneration)status.textContent='Pix indisponível no momento. Você pode continuar o agendamento normalmente.';}
+  },200);
+}
+async function copyFormPix(){
+  const inp=document.getElementById('formPixKey'),btn=document.getElementById('formPixCopy'),gen=formPixGeneration,key=inp.value;
+  if(!key||!formPixPhone||formPixPhone!==normalizeClientPhone(document.getElementById('bkPhone').value))return;
+  try{await navigator.clipboard.writeText(key);if(gen===formPixGeneration)btn.textContent='Chave copiada';}
+  catch(e){if(gen!==formPixGeneration)return;inp.focus();inp.select();inp.setSelectionRange(0,inp.value.length);try{if(document.execCommand('copy')){btn.textContent='Chave copiada';return;}}catch(_){}alert('Copie a chave selecionada.');}
+}
+// A opção também permanece disponível após a confirmação normal, sem nova gravação.
 let optionalPixBooking=null,optionalPixGeneration=0;
 function clearOptionalPix(){
   optionalPixBooking=null;optionalPixGeneration++;
@@ -1043,7 +1086,7 @@ function resetBooking(){
   document.getElementById('bookingDone').classList.add('hidden');
   document.getElementById('bookingForm').classList.remove('hidden');
   document.getElementById('bkName').value='';document.getElementById('bkPhone').value='';
-  document.getElementById('bkDate').value='';fillDates();renderSlots();
+  document.getElementById('bkDate').value='';fillDates();renderSlots();refreshFormPix();
 }
 
 /* ============ ADMIN ============ */
@@ -1947,7 +1990,10 @@ async function previewRetentionReport(){
 }
 
 /* ============ INIT ============ */
-document.getElementById('bkService').addEventListener('change',()=>{fillDates();renderSlots();});
+document.getElementById('bkService').addEventListener('change',()=>{fillDates();renderSlots();updateFormPixPrice();});
+document.getElementById('bkPhone').addEventListener('input',refreshFormPix);
+document.getElementById('bkPhone').addEventListener('change',()=>{if(normalizeClientPhone(document.getElementById('bkPhone').value)!==formPixRequestedPhone)refreshFormPix();});
+refreshFormPix();
 boot();
 
 /* ============ ATUALIZAÇÃO AUTOMÁTICA (quase tempo real) ============ */
